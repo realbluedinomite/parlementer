@@ -1,0 +1,215 @@
+# Parlementer — CI tes otomatis di GitHub Actions.
+#
+# AUDIT (28 Nov 2026): deploy LIVE tetap auto-pull VPS tiap 3 menit dari
+# master (git pull --ff-only -> npm install bila package.json berubah ->
+# systemctl restart). Workflow ini HANYA memberi sinyal hijau/merah —
+# TIDAK menghalangi deploy, TIDAK deploy apa pun, TIDAK menyentuh secret.
+#
+# Tiap job jalan di runner GitHub sendiri (VM terpisah), jadi tidak ada
+# tabrakan port/DB antar job — itulah kenapa job dipisah, bukan satu
+# `npm run test:all`:
+#   - e2e memakai port 3456 + SQLite /tmp/parlementer-e2e.db (self-contained).
+#   - pg-verify + pg-concurrency butuh Postgres 16 asli (service container);
+#     pg-test + xp-rollback memakai pg-mem (tanpa Postgres sungguhan).
+#     Service Postgres jalan di tmpfs + fsync/synchronous_commit/full_page_writes
+#     off (ci-tuning 29 Nov 2026) — DB tes dibuang tiap run, jadi aman;
+#     query/transaksi/constraint/locking berperilaku sama, hanya tidak
+#     menunggu durability. Sumber pola: https://flakytest.dev/guides/fast-test-database-server/
+#   - Suite DOM berbagi port (3471 dipakai 3 suite, 3472 dipakai 2 suite),
+#     jadi di dalam satu runner harus BERURUTAN; matrix 6 shard membagi
+#     128 suite (Des 2026) ke 6 runner terpisah supaya cepat tanpa tabrakan.
+#     (Maksimalkan 28 Nov 2026 20:36 WIB — perintah pemilik "maksimalkan":
+#     shard 3 -> 6; 20:40 WIB — "habisin aja": shard 6 -> 17, total
+#     20 job/run = batas maksimal akun GitHub Free; npm cache sudah aktif
+#     di semua job via setup-node. Optimasi 28 Nov 2026 23:49 WIB —
+#     perintah pemilik "lakukan semuanya yang terbaik untuk optimalisasi":
+#     shard 17 -> 6, total 9 job/run, supaya 2 run penuh bisa jalan
+#     PARALEL dalam batas 20 job akun GitHub Free. Bila beberapa branch
+#     push bersamaan, run-runnya tidak lagi antre satu-satu.)
+#   - ssl-warning hanya menguji logika konfigurasi SSL (URL dummy).
+#
+# AUDIT CI-OPT (3 Des 2026, run master 47082188474 — 5 mnt 37 dtk):
+#   - npm cache HIT di semua job (cache 11 MB, `npm ci` ~2 dtk/job) — tidak
+#     ada celah caching; jangan utak-atik setup-node.
+#   - Bottleneck sesungguhnya adalah DURASI TES, bukan setup: e2e 310 dtk
+#     (langkah tes) dan DOM shard 3 326 dtk. Setup/checkout/npm ci total
+#     hanya ~5 dtk/job.
+#   - DOM shard lama (`i % 6` alfabetis) timpang: beban terukur 2 run
+#     [249, 259, 296, 323, 241, 205] dtk. Diganti pemetaan
+#     test/dom-shards.json (greedy longest-first, beban ~262 dtk/shard,
+#     maks 263 dtk) via scripts/run-dom-shard.mjs. File baru yang belum
+#     masuk manifest tetap jalan via fallback — cakupan tidak berkurang.
+#   - Trigger mengabaikan perubahan murni dokumentasi (README.md, docs/**)
+#     — file-file itu tidak dibaca tes mana pun (hanya disebut di komentar).
+#     SENGAJA TIDAK `**.md`: test/backgrounds-dom.js membaca
+#     public/img/backgrounds/SOURCES.md, jadi perubahan .md itu harus
+#     tetap menjalankan CI.
+#   - Job misc kini memeriksa SEMUA 14 output `npm run build` (dulu hanya
+#     6): 8 file .min.js baru (bank, admin, shares, dsb.) sebelumnya bisa
+#     basi tanpa ketahuan CI. Build terverifikasi deterministik lokal
+#     (`npm run build` -> 0 file kotor di public/).
+#   - Postgres service: health-interval 10 dtk -> 5 dtk (init container
+#     25 dtk di run baseline; penghematan beberapa detik, job pg bukan
+#     jalur kritis — totalnya 53 dtk).
+#   - TIDAK diubah: jumlah tes, fail-fast/concurrency master, cakupan job.
+#     e2e (~310 dtk, banyak sleep anti-spam 6 dtk + polling pergantian
+#     hari) tetap jalur kritis — memecahnya butuh refactor test/e2e.js,
+#     diusulkan terpisah, bukan di sini.
+#
+# Trigger: push ke semua branch + pull_request. Tanpa secrets.
+name: Tes Parlementer
+
+on:
+  push:
+    paths-ignore:
+      - 'README.md'
+      - 'docs/**'
+  pull_request:
+    paths-ignore:
+      - 'README.md'
+      - 'docs/**'
+
+permissions:
+  contents: read
+
+# Push baru membatalkan run lama di branch yang sama (hemat slot runner).
+# Pengecualian: run di master TIDAK PERNAH dibatalkan — run master adalah
+# sinyal konfirmasi pasca-merge (satu push merge = satu run hijau yang
+# utuh); bila dua merge mendarat berdekatan, run master kedua antre di
+# belakang run pertama, bukan membatalkannya.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
+jobs:
+  e2e:
+    name: e2e (SQLite, port 3456)
+    runs-on: ubuntu-latest
+    # Baseline Nov 2026: ~4 mnt/run. Timeout 12 mnt = 3× normal (dulu 30).
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Install dependensi
+        run: npm ci
+      - name: Tes end-to-end
+        run: npm test
+
+  pg:
+    name: Postgres (pg-test + pg-verify + pg-concurrency)
+    runs-on: ubuntu-latest
+    # Baseline Nov 2026: ~50 dtk/run. Timeout 5 mnt = 6× normal (dulu 30).
+    timeout-minutes: 5
+    services:
+      postgres:
+        image: postgres:16
+        # Argumen diteruskan ke server postgres (docker-entrypoint).
+        # fsync + full_page_writes hanya bisa di-set via command line/config.
+        command: -c fsync=off -c synchronous_commit=off -c full_page_writes=off
+        env:
+          POSTGRES_USER: parlementer_test
+          POSTGRES_PASSWORD: parlementer_test
+          POSTGRES_DB: parlementer_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 8
+          --tmpfs /var/lib/postgresql/data
+    env:
+      DATABASE_URL: postgres://parlementer_test:parlementer_test@127.0.0.1:5432/parlementer_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Install dependensi
+        run: npm ci
+      - name: pg-test (pg-mem)
+        run: npm run test:pg
+      - name: pg-verify (migrasi Postgres sungguhan)
+        run: npm run test:pg-verify
+      - name: pg-concurrency
+        run: npm run test:conc
+
+  dom:
+    name: DOM shard ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    # Baseline Des 2026 (setelah rebalance test/dom-shards.json): shard
+    # paling lambat ~4 mnt 23 dtk (dulu ~5 mnt 26 dtk, `i % 6` alfabetis).
+    # Timeout 12 mnt = ~3× shard terlambat (dulu 30).
+    timeout-minutes: 12
+    strategy:
+      # fail-fast hanya di run BUKAN master (umpan balik cepat saat branch merah);
+      # di master tetap false supaya gambaran kegagalan lengkap.
+      fail-fast: ${{ github.ref != 'refs/heads/master' }}
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Install dependensi
+        run: npm ci
+      - name: Jalankan suite DOM shard ${{ matrix.shard }} (berurutan)
+        # Pemetaan file -> shard dari test/dom-shards.json (rebalance
+        # 3 Des 2026: beban ~262 dtk/shard, dulu `i % 6` alfabetis timpang
+        # 205-323 dtk). File baru di luar manifest tetap jalan via fallback.
+        run: node scripts/run-dom-shard.mjs ${{ matrix.shard }}
+
+  misc:
+    name: misc (xp-rollback + ssl + health + public-announcements)
+    runs-on: ubuntu-latest
+    # Baseline Nov 2026: ~12 dtk/run. Timeout 5 mnt = lantai aman (dulu 30).
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Install dependensi
+        run: npm ci
+      - name: build-minified (semua file .min harus segar dari sumber — bila ada yang edit sumber JS/CSS tanpa `npm run build`, job ini merah)
+        # Daftar = SEMUA output `npm run build` (14 file + .map). Dulu hanya
+        # 6 output yang diperiksa; 8 .min.js lainnya (bank, admin, shares,
+        # device-id, anti-ganda, about-developer) bisa basi tanpa ketahuan.
+        run: npm run build && git diff --exit-code -- public/js/app.min.js public/js/app.min.js.map public/js/image-tools.min.js public/js/image-tools.min.js.map public/js/i18n.min.js public/js/i18n.min.js.map public/js/guide-data.min.js public/js/guide-data.min.js.map public/js/inventory-ui.min.js public/js/inventory-ui.min.js.map public/js/admin-level.min.js public/js/admin-level.min.js.map public/js/admin-bulk-ban.min.js public/js/admin-bulk-ban.min.js.map public/js/shares-ui.min.js public/js/shares-ui.min.js.map public/js/bank-menu.min.js public/js/bank-menu.min.js.map public/js/bank-transfer.min.js public/js/bank-transfer.min.js.map public/js/device-id.min.js public/js/device-id.min.js.map public/js/anti-ganda.min.js public/js/anti-ganda.min.js.map public/js/about-developer.min.js public/js/about-developer.min.js.map public/js/captcha.min.js public/js/captcha.min.js.map public/css/style.min.css public/css/style.min.css.map
+      - name: xp-rollback (pg-mem)
+        run: npm run test:xp-rollback
+      - name: ssl-warning
+        run: npm run test:ssl
+      - name: health (GET /api/health)
+        run: npm run test:health
+      - name: public-announcements (GET /api/public/announcements)
+        run: npm run test:public-announcements
+      - name: rate-limit-retry-after (header Retry-After di 429)
+        run: npm run test:rate-limit-retry-after
+      - name: rate-limit-headers (header X-RateLimit-* di rute dibatasi)
+        run: npm run test:rate-limit-headers
+      - name: captcha-rate-limit (batas penerbitan CAPTCHA 10/IP/10 menit)
+        run: npm run test:captcha-rate-limit
+      - name: trust-proxy (X-Forwarded-For hanya dari proxy tepercaya)
+        run: npm run test:trust-proxy
+      - name: token-algorithm (token sesi hanya HS256 + CAPTCHA timing-safe)
+        run: npm run test:token-algorithm
+      - name: request-id (header X-Request-Id di respons API)
+        run: npm run test:request-id
+      - name: 'api-no-store (header Cache-Control: no-store di respons API)'
+        run: npm run test:api-no-store
+      - name: 'response-time (header X-Response-Time di respons API)'
+        run: npm run test:response-time
+      - name: 'api-error-body (badan error API: JSON rusak 400 + body >3 MB 413)'
+        run: npm run test:api-error-body
+      - name: 'api-error-requestid (requestId di badan 429 limiter + 403 banned)'
+        run: npm run test:api-error-requestid
+      - name: no-ads-in-test-mode (skrip iklan tidak disajikan di mode tes)
+        run: npm run test:no-ads
