@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Civilations Territory Map — Leaflet bridge</title>
+<link rel="stylesheet" href="leaflet.css">
+<style>
+  html, body { margin: 0; height: 100%; background: #0b1a2b; font-family: system-ui, sans-serif; }
+  #map { height: 100%; background: #0b1a2b; }
+  #hud { position: absolute; top: 10px; left: 10px; z-index: 1000; background: #101c2c; color: #e6edf3;
+         padding: 10px 12px; border-radius: 10px; font-size: 13px; max-width: 260px; box-shadow: 0 4px 18px rgba(0,0,0,.5); }
+  #hud input { width: 100%; box-sizing: border-box; background: #0b1a2b; border: 1px solid #2a3b52; color: #e6edf3;
+               border-radius: 6px; padding: 5px 8px; margin-top: 6px; }
+  #results { position: absolute; list-style: none; margin: 6px 0 0; padding: 0; }
+  #results li { padding: 3px 6px; border-radius: 4px; cursor: pointer; }
+  #results li:hover { background: #22334b; }
+  #sync-state { font-size: 11px; color: #7d93ad; margin-top: 6px; }
+  .leaflet-container { background: #0b1a2b; }
+  .leaflet-popup-content-wrapper { background: #101c2c; color: #e6edf3; }
+  .leaflet-popup-tip { background: #101c2c; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="hud">
+  <strong style="letter-spacing:.06em">CIVILATIONS</strong> <span style="color:#7d93ad">live ownership</span>
+  <input id="search" autocomplete="off" placeholder="Search a territory…">
+  <ul id="results"></ul>
+  <div id="sync-state">loading…</div>
+</div>
+<script src="leaflet.js"></script>
+<script src="civilation-sync.js"></script>
+</body>
+</html>
